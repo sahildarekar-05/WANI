@@ -1,12 +1,12 @@
 {
   "classes": [
-    "hello",
-    "good",
-    "thankyou",
-    "goodmorning",
     "bathroom",
+    "good",
+    "goodmorning",
+    "hello",
+    "help",
     "please",
-    "help"
+    "thankyou"
   ],
   "colors": [
     [

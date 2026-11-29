@@ -140,16 +140,16 @@ def open_camera(
     serial_port: Optional[str] = None,
     baud: int = 921600,
     stream_url: Optional[str] = None,
-    allow_laptop_cam: bool = False,
+    allow_laptop_cam: bool = True,
 ):
-    """Open the external ESP32-CAM without silently falling back to the laptop webcam.
+    """Open the configured camera (laptop webcam by default, or external ESP32-CAM if specified).
 
-    Priority when no explicit source is given:
-    1. External USB/UVC camera indices (1..4)
-    2. Auto-detected ESP32 USB Serial COM port:
-       - If CameraWebServer prints an http://<IP> URL at 115200 baud, opens its MJPEG stream.
-       - If raw JPEG bytes are streamed over serial, reads them via SerialCameraCapture.
-    3. Laptop built-in camera (index 0) ONLY if `allow_laptop_cam=True`
+    Priority:
+    1. Explicit `stream_url` (ESP32-CAM MJPEG URL)
+    2. Explicit `camera_index` (e.g. 0 for built-in laptop camera, 1+ for external USB)
+    3. Explicit or auto-detected ESP32 USB Serial COM port
+    4. External USB/UVC camera indices (1..4)
+    5. Laptop built-in camera (index 0) when `allow_laptop_cam=True`
     """
     if stream_url:
         cap = _create_cv2_capture(stream_url)
@@ -157,7 +157,8 @@ def open_camera(
 
     if camera_index is not None:
         cap = _create_cv2_capture(camera_index)
-        return cap, f"USB/UVC Camera #{camera_index}"
+        label = "Built-in Laptop Camera #0" if camera_index == 0 else f"USB/UVC Camera #{camera_index}"
+        return cap, label
 
     if not serial_port:
         for idx in (1, 2, 3, 4):

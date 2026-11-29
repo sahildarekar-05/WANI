@@ -19,14 +19,16 @@ from utils.logger import get_logger
 from utils.rich_handlers import DetectionHandler
 from utils.setup import get_classes, get_colors, get_phrases
 
-parser = argparse.ArgumentParser(description="Real-time SignDETR detection with external ESP32-CAM and TTS")
-parser.add_argument("--camera", type=int, default=None, help="Explicit USB/UVC camera index (e.g. 1)")
+parser = argparse.ArgumentParser(description="Real-time SignDETR detection with laptop camera (or optional external ESP32-CAM) and TTS")
+parser.add_argument("--camera", type=int, default=None, help="Camera index (defaults to 0 for built-in laptop camera)")
 parser.add_argument("--serial-port", type=str, default=None, help="USB Serial port for ESP32-CAM JPEG stream (e.g. COM3)")
 parser.add_argument("--baud", type=int, default=921600, help="Baud rate for --serial-port (default: 921600)")
 parser.add_argument("--stream-url", type=str, default=None, help="Optional ESP32-CAM MJPEG URL (e.g. http://192.168.1.50:81/stream)")
-parser.add_argument("--allow-laptop-cam", action="store_true", help="Allow fallback to built-in laptop camera (index 0) if no external camera is found")
-parser.add_argument("--conf", type=float, default=0.95, help="Minimum confidence threshold for hand sign detections (default: 0.95)")
-parser.add_argument("--min-skin-ratio", type=float, default=0.06, help="Minimum YCrCb skin-pixel ratio inside bbox to reject background (default: 0.06, 0 to disable)")
+parser.add_argument("--allow-laptop-cam", action="store_true", default=True, help="Allow built-in laptop camera (index 0, enabled by default)")
+parser.add_argument("--conf", type=float, default=0.35, help="Minimum confidence threshold for displaying bounding boxes (default: 0.35)")
+parser.add_argument("--speak-conf", type=float, default=0.70, help="Minimum confidence threshold (> 0.70) required to predict/speak a word (default: 0.70)")
+parser.add_argument("--cooldown", type=float, default=1.5, help="Minimum gap in seconds between consecutive spoken predictions (default: 1.5)")
+parser.add_argument("--min-skin-ratio", type=float, default=0.0, help="Minimum YCrCb skin-pixel ratio inside bbox to reject background (default: 0.0 disabled)")
 parser.add_argument("--checkpoint", type=str, default=None, help="Path to trained model checkpoint (defaults to checkpoints/latest_model.pt if present, else pretrained/4426_model.pt)")
 parser.add_argument("--list-cameras", action="store_true", help="List available OpenCV camera indices & COM ports and exit")
 args = parser.parse_args()
@@ -68,10 +70,14 @@ model = DETR(num_classes=len(CLASSES)).to(device)
 model.eval()
 model.load_pretrained(str(CHECKPOINT_PATH))
 
-logger.realtime("Starting external ESP32 / USB camera capture...")
+selected_camera = args.camera
+if selected_camera is None and args.serial_port is None and args.stream_url is None:
+    selected_camera = 0
+
+logger.realtime("Starting camera capture...")
 try:
     cap, camera_source = open_camera(
-        camera_index=args.camera,
+        camera_index=selected_camera,
         serial_port=args.serial_port,
         baud=args.baud,
         stream_url=args.stream_url,
@@ -88,9 +94,10 @@ logger.success(f"Connected to {camera_source}")
 
 # Initialize temporal gesture recognizer & sequential TTS engine
 gesture_recognizer = GestureSequenceRecognizer(
-    window_size=6,
-    min_consistent_frames=4,
-    reset_empty_frames=5,
+    window_size=4,
+    min_consistent_frames=3,
+    reset_empty_frames=15,
+    cooldown_seconds=args.cooldown,
     phrase_map=PHRASES,
 )
 speech_engine = SequentialSpeechEngine()
@@ -121,7 +128,7 @@ try:
         probabilities = full_probs[:, :, :-1]
         no_obj_probs = full_probs[:, :, -1]
         max_probs, max_classes = probabilities.max(-1)
-        keep_mask = (max_probs > args.conf) & (max_probs > no_obj_probs * 2.0)
+        keep_mask = (max_probs > args.conf) & (max_probs > no_obj_probs)
 
         batch_indices, query_indices = torch.where(keep_mask)
 
@@ -178,26 +185,28 @@ try:
                 cv2.LINE_AA,
             )
 
-        # 1. Predict first: stabilize frame predictions into a gesture event
-        top_gesture = (
-            max(detections, key=lambda d: d["confidence"])["class"]
-            if detections
+        # 1. Predict first: only commit/speak when confidence > speak_conf (70%)
+        top_det = max(detections, key=lambda d: d["confidence"]) if detections else None
+        confident_gesture = (
+            top_det["class"]
+            if (top_det is not None and top_det["confidence"] > args.speak_conf)
             else None
         )
-        new_phrase = gesture_recognizer.update(top_gesture)
+        new_phrase = gesture_recognizer.update(confident_gesture)
 
         # 2. Display prediction & HUD on screen first, then speak sequentially
+        live_text = f"{top_det['class']} ({top_det['confidence']:.2f})" if top_det else "None"
         latest_text = gesture_recognizer.latest_gesture_text or "Waiting..."
         sentence_text = gesture_recognizer.get_sentence() or "(waiting for sign...)"
         speech_status = speech_engine.get_status()
-        hud_top = max(0, frame_h - 92)
+        hud_top = max(0, frame_h - 115)
         cv2.rectangle(frame, (0, hud_top), (frame_w, frame_h), (20, 20, 20), -1)
         cv2.putText(
             frame,
-            f"Gesture: {latest_text}   |   Speech: {speech_status}",
-            (12, frame_h - 64),
+            f"Live: {live_text}   |   Last: {latest_text}   |   Speech: {speech_status}",
+            (12, frame_h - 86),
             cv2.FONT_HERSHEY_SIMPLEX,
-            0.62,
+            0.55,
             (255, 220, 100),
             2,
             cv2.LINE_AA,

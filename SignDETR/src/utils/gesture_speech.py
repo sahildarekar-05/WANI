@@ -3,7 +3,10 @@
 from collections import Counter, deque
 import queue
 import re
+import subprocess
+import sys
 import threading
+import time
 from typing import Deque, Dict, List, Optional, Tuple
 
 import cv2
@@ -19,7 +22,7 @@ def is_valid_hand_box(
     """Filter out background false positives using box geometry and YCrCb skin presence."""
     _, _, nw, nh = norm_cxcywh
     area = nw * nh
-    if nw < 0.06 or nh < 0.06 or area < 0.01 or area > 0.70:
+    if nw < 0.06 or nh < 0.06 or area < 0.01 or area > 0.95:
         return False
 
     if min_skin_ratio <= 0.0:
@@ -96,7 +99,8 @@ class GestureSequenceRecognizer:
         self,
         window_size: int = 5,
         min_consistent_frames: int = 3,
-        reset_empty_frames: int = 5,
+        reset_empty_frames: int = 15,
+        cooldown_seconds: float = 1.5,
         phrase_map: Optional[Dict[str, str]] = None,
     ) -> None:
         if min_consistent_frames < 1 or min_consistent_frames > window_size:
@@ -104,12 +108,14 @@ class GestureSequenceRecognizer:
         self.window_size = window_size
         self.min_consistent_frames = min_consistent_frames
         self.reset_empty_frames = reset_empty_frames
+        self.cooldown_seconds = cooldown_seconds
         self.phrase_map = phrase_map or {}
 
         self.history: Deque[Optional[str]] = deque(maxlen=window_size)
         self.active_gesture: Optional[str] = None
         self.latest_gesture_text: Optional[str] = None
         self.empty_streak: int = 0
+        self.last_emit_time: float = 0.0
         self.sentence_tokens: List[str] = []
 
     def update(self, frame_gesture: Optional[str]) -> Optional[str]:
@@ -141,8 +147,14 @@ class GestureSequenceRecognizer:
         if top_gesture == self.active_gesture:
             return None
 
+        # Enforce a cooldown gap between consecutive predictions
+        now = time.monotonic()
+        if self.cooldown_seconds > 0 and (now - self.last_emit_time) < self.cooldown_seconds:
+            return None
+
         # New stabilized gesture (either from another gesture or after neutral reset)
         self.active_gesture = top_gesture
+        self.last_emit_time = now
         phrase = format_gesture_text(top_gesture, self.phrase_map)
         self.latest_gesture_text = phrase
         self.sentence_tokens.append(phrase)
@@ -158,6 +170,7 @@ class GestureSequenceRecognizer:
         self.active_gesture = None
         self.latest_gesture_text = None
         self.empty_streak = 0
+        self.last_emit_time = 0.0
         self.sentence_tokens.clear()
 
 
@@ -201,45 +214,82 @@ class SequentialSpeechEngine:
         if self._thread.is_alive():
             self._thread.join(timeout=timeout)
 
+    def _start_powershell_tts(self) -> Optional[subprocess.Popen]:
+        """Start a persistent Windows PowerShell System.Speech synthesizer process."""
+        if sys.platform != "win32":
+            return None
+        sapi_rate = max(-10, min(10, int((self.rate - 165) / 15)))
+        sapi_vol = max(0, min(100, int(self.volume * 100)))
+        ps_script = (
+            "Add-Type -AssemblyName System.Speech; "
+            "$synth = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
+            f"$synth.Rate = {sapi_rate}; "
+            f"$synth.Volume = {sapi_vol}; "
+            "while ($null -ne ($line = [Console]::In.ReadLine())) { "
+            "if ($line -eq '__EXIT__') { break }; "
+            "if ($line.Trim().Length -gt 0) { "
+            "$synth.Speak($line); "
+            "[Console]::Out.WriteLine('OK'); "
+            "[Console]::Out.Flush() "
+            "} }"
+        )
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        try:
+            proc = subprocess.Popen(
+                ["powershell", "-NoProfile", "-Command", ps_script],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                encoding="utf-8",
+                creationflags=creationflags,
+            )
+            return proc
+        except Exception:
+            return None
+
     def _worker(self) -> None:
         com_initialized = False
-        try:
-            import pythoncom  # type: ignore
-
-            pythoncom.CoInitialize()
-            com_initialized = True
-        except Exception:
-            pass
-
+        ps_proc = self._start_powershell_tts()
         sapi_voice = None
         pyttsx_engine = None
 
-        # Prefer native Windows SAPI.SpVoice directly to avoid pyttsx3's
-        # single-utterance runAndWait() lockup bug on Windows.
-        try:
-            import win32com.client  # type: ignore
-
-            sapi_voice = win32com.client.Dispatch("SAPI.SpVoice")
-            # Map WPM-style rate (default ~165) to SAPI Rate (-10..10)
-            sapi_rate = max(-10, min(10, int((self.rate - 165) / 15)))
-            sapi_voice.Rate = sapi_rate
-            sapi_voice.Volume = max(0, min(100, int(self.volume * 100)))
+        if ps_proc is not None:
             self._set_status("Idle")
-        except Exception:
-            sapi_voice = None
-
-        if sapi_voice is None:
+        else:
             try:
-                import pyttsx3
+                import pythoncom  # type: ignore
 
-                pyttsx_engine = pyttsx3.init()
-                pyttsx_engine.setProperty("rate", self.rate)
-                pyttsx_engine.setProperty("volume", self.volume)
-                self._set_status("Idle")
+                pythoncom.CoInitialize()
+                com_initialized = True
             except Exception:
-                pyttsx_engine = None
-                self._available = False
-                self._set_status("TTS Unavailable")
+                pass
+
+            try:
+                import win32com.client  # type: ignore
+
+                candidate = win32com.client.Dispatch("SAPI.SpVoice")
+                if candidate.GetVoices().Count > 0:
+                    sapi_rate = max(-10, min(10, int((self.rate - 165) / 15)))
+                    candidate.Rate = sapi_rate
+                    candidate.Volume = max(0, min(100, int(self.volume * 100)))
+                    sapi_voice = candidate
+                    self._set_status("Idle")
+            except Exception:
+                sapi_voice = None
+
+            if sapi_voice is None:
+                try:
+                    import pyttsx3
+
+                    pyttsx_engine = pyttsx3.init()
+                    pyttsx_engine.setProperty("rate", self.rate)
+                    pyttsx_engine.setProperty("volume", self.volume)
+                    self._set_status("Idle")
+                except Exception:
+                    pyttsx_engine = None
+                    self._available = False
+                    self._set_status("TTS Unavailable")
 
         try:
             while not self._stop_event.is_set():
@@ -254,7 +304,14 @@ class SequentialSpeechEngine:
 
                 self._set_status(f'Speaking "{text}"')
                 try:
-                    if sapi_voice is not None:
+                    if ps_proc is not None and ps_proc.poll() is None and ps_proc.stdin and ps_proc.stdout:
+                        safe_text = text.replace("\r", " ").replace("\n", " ")
+                        ps_proc.stdin.write(safe_text + "\n")
+                        ps_proc.stdin.flush()
+                        ack = ps_proc.stdout.readline()
+                        if not ack:
+                            raise RuntimeError("PowerShell TTS process closed unexpectedly")
+                    elif sapi_voice is not None:
                         sapi_voice.Speak(text)
                     elif pyttsx_engine is not None:
                         pyttsx_engine.say(text)
@@ -266,6 +323,18 @@ class SequentialSpeechEngine:
 
                 self._queue.task_done()
         finally:
+            if ps_proc is not None:
+                try:
+                    if ps_proc.poll() is None and ps_proc.stdin:
+                        ps_proc.stdin.write("__EXIT__\n")
+                        ps_proc.stdin.flush()
+                    ps_proc.wait(timeout=2.0)
+                except Exception:
+                    try:
+                        ps_proc.kill()
+                    except Exception:
+                        pass
+                ps_proc = None
             sapi_voice = None
             if pyttsx_engine is not None:
                 try:

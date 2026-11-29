@@ -1,0 +1,3 @@
+2026-11-29 15:03:52,987 - model - WARNING - [warning]Class count changed (3 -> 7); loading backbone & transformer weights and reinitializing classification head.[/warning]
+2026-11-29 15:22:36,399 - model - ERROR - [error]Failed to load checkpoint: Checkpoint 'checkpoints/99_model.pt' was trained for 7 classes, but config.json defines 3 classes. Run 'uv run src/train.py' first to train a model for your current classes.[/error]
+2026-11-29 15:24:34,260 - model - WARNING - [warning]Class count changed (3 -> 7); loading backbone & transformer weights and reinitializing classification head.[/warning]
